@@ -933,7 +933,7 @@ const IPV4_PREFIX_MAX = 32;
 const UINT32_SPACE = 4294967296;
 
 // mihomo 订阅模板：直接编辑下方 YAML 即可
-//（__PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__
+//（__PROXIES__ / __NODE_NAMES__ / __VPNGATE_PROXIES__ / __LANDING_PROXIES__ / __VPNGATE_AUTO_GROUP__
 //  由 renderMihomoConfig 按行替换，注释行不参与替换）。
 const MIHOMO_TEMPLATE = `
 # ============================================================================
@@ -948,11 +948,12 @@ const MIHOMO_TEMPLATE = `
 #   节点名格式：协议-序号（不含端点，端点见各节点 server/port 字段）
 #   例：AmneziaWG-1 / MASQUE_H2-1 / MASQUE_H3-1（同协议内序号各自从 1 递增）
 #   协议固定三种：AmneziaWG、MASQUE_H2、MASQUE_H3（改标签见 PROTOCOL_* 常量）
-#   分组为「🚀 节点选择」（select）、「⚡ 自动选择」（url-test）、「🏠 落地选择」（select），定义见下方 proxy-groups。
+#   分组为「🚀 节点选择」（select）、「⚡ 自动选择」（url-test）、「🏠 落地选择」（select）；有 VPN Gate 节点时另有
+#   「⚡ VPN Gate 自动选择」（url-test），定义见下方 proxy-groups。
 #   组名以 emoji 开头便于在客户端里一眼区分用途（组名含 emoji 与空格，YAML 里一律双引号）。
 #   节点名含连字符与下划线（如 MASQUE_H2-1），流式列表里一律保持双引号（生成器已用 JSON.stringify 输出）。
 #
-# 占位符（只有这四个，名字固定，请勿新增第五个；按行替换，注释行不参与替换）：
+# 占位符（只有这五个，名字固定；按行替换，注释行不参与替换）：
 #   __PROXIES__     位于 proxies: 之下，独占一行（保留 2 空格缩进）。
 #                   生成时被替换为节点列表项，每项以 "- " 开头、整体缩进 2 空格。
 #   __NODE_NAMES__  位于 proxy-groups 各分组的 proxies: 流式列表内（🚀 节点选择 / ⚡ 自动选择 各出现一次）。
@@ -960,8 +961,9 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "⚡ VPN Gate 自动选择", "JP VPN Gate 公共中继-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
+#   __VPNGATE_AUTO_GROUP__  位于 proxy-groups 下，独占一行；有 VPN Gate 节点时替换为 url-test 自动选择组，无节点时删除。
 #
 # 校验（生成后必做，替换后的成品文件）：
 #   mihomo -t -f ./warp.yaml
@@ -1101,7 +1103,7 @@ proxies:
 # ---------------------------------------------------------------------------
 # 7. proxy-groups（分组名被 rules 与生成器引用，改名需同步改 rules）
 #    🚀 节点选择（手选）→ ⚡ 自动选择（测速）；两者均引用全部 WARP 节点，节点名自带协议 / 序号，便于手选与排障
-#    🏠 落地选择（默认首项「🚀 节点选择」= 不套落地）→ 🚀 节点选择（沿用其结果）/ 某个落地节点（链式出口）
+#    🏠 落地选择（默认首项「🚀 节点选择」= 不套落地）→ WARP / VPN Gate 自动测速组 / 单个 VPN Gate 中继（手动）
 #    组名以 emoji 开头便于一眼区分用途；组名含 emoji 与空格，必须双引号（JSON.stringify 风格）。
 # ---------------------------------------------------------------------------
 proxy-groups:
@@ -1116,6 +1118,8 @@ proxy-groups:
     interval: 150
     tolerance: 50
     proxies: [__NODE_NAMES__]
+  # VPN Gate 可用性与延迟检测；仅在该分组被选中时探测，避免平时后台测试公共中继
+  __VPNGATE_AUTO_GROUP__
   # VPN Gate 公共中继出口：默认首项「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
   # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
   # 注意：mihomo 的 openvpn 出站只支持 TCP，VPN Gate 侧也只发 IPv4（节点块里 udp: true 仅为内核 outbound 宣告）
@@ -1701,20 +1705,43 @@ function renderNodeNames(nodeNames) {
 }
 
 /**
+ * Render the optional VPN Gate url-test group; no relays means no empty group.
+ * The 204 response and bounded timeout make failed OpenVPN relays unavailable to the selector.
+ * @param {string[]} vpnGateNames VPN Gate relay names
+ * @returns {string} An indented proxy-group block, or an empty string
+ */
+function renderVpnGateAutoGroup(vpnGateNames) {
+    const names = (Array.isArray(vpnGateNames) ? vpnGateNames : [])
+        .map((name) => name === null || name === undefined ? "" : String(name))
+        .filter(Boolean);
+    if (!names.length) return "";
+    return [
+        '  - name: "⚡ VPN Gate 自动选择"',
+        "    type: url-test",
+        '    url: "https://www.gstatic.com/generate_204"',
+        "    interval: 300",
+        "    timeout: 5000",
+        "    expected-status: 204",
+        "    tolerance: 50",
+        "    lazy: true",
+        `    proxies: [${renderNodeNames(names)}]`,
+    ].join("\n");
+}
+
+/**
  * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
- * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
+ * 有中继时紧随其后加入 VPN Gate 自动组，再保留全部单个中继供手动选择；所有项统一 JSON.stringify。
  * @param {string[]} vpnGateNames 落地节点名列表
- * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
+ * @returns {string} 带方括号的流式列表文本；无中继时仅含 `["🚀 节点选择"]`
  */
 function renderLandingProxies(vpnGateNames) {
-    const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
+    const names = (Array.isArray(vpnGateNames) ? vpnGateNames : [])
+        .map((name) => name === null || name === undefined ? "" : String(name))
+        .filter(Boolean);
     const items = [JSON.stringify("🚀 节点选择")];
-    for (const name of names) {
-        const text = name === null || name === undefined ? "" : String(name);
-        if (!text) continue;
-        items.push(JSON.stringify(text));
-    }
+    if (names.length) items.push(JSON.stringify("⚡ VPN Gate 自动选择"));
+    for (const name of names) items.push(JSON.stringify(name));
     return `[${items.join(", ")}]`;
 }
 
@@ -1722,12 +1749,13 @@ function renderLandingProxies(vpnGateNames) {
  * 按 MIHOMO_TEMPLATE 头部注释的占位符约定，把模板 + 节点数据渲染成最终订阅。
  * 按行处理并跳过注释行：模板头注释里写着占位符名本身，全局 replaceAll 会污染注释。
  *
- * 四个占位符（缺省参数保证旧调用方行为不变）：
+ * 五个占位符（缺省参数保证旧调用方行为不变）：
  *   - __PROXIES__          独占行，整体替换为 proxies 块；
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]。
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "⚡ VPN Gate 自动选择", "JP VPN Gate 公共中继-1", ...]；
+ *   - __VPNGATE_AUTO_GROUP__ 独占行，有 VPN Gate 节点时替换为自动测速组，无节点时删除。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
  * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[]}} data
@@ -1735,13 +1763,14 @@ function renderLandingProxies(vpnGateNames) {
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
- *        vpnGateNames: VPN Gate 节点名列表，注入 __LANDING_PROXIES__
+ *        vpnGateNames: VPN Gate 节点名列表，注入自动测速组与 __LANDING_PROXIES__
  * @returns {string} 可被 mihomo 直接加载的完整 YAML
  */
 function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "", vpnGateNames = [] }) {
     if (!proxies || !proxies.trim()) throw new Error("proxies block is empty");
     const names = renderNodeNames(nodeNames);
     const landing = renderLandingProxies(vpnGateNames);
+    const gateAutoGroup = renderVpnGateAutoGroup(vpnGateNames);
     const gateBlock = (vpnGateProxies === null || vpnGateProxies === undefined ? "" : String(vpnGateProxies))
         .trimEnd()
         .replace(/^\n/, "");
@@ -1762,6 +1791,10 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
                 lines.push("");
                 lines.push(gateBlock);
             }
+            continue;
+        }
+        if (line.trim() === "__VPNGATE_AUTO_GROUP__") {
+            if (gateAutoGroup) lines.push(gateAutoGroup);
             continue;
         }
         lines.push(line.split("__NODE_NAMES__").join(names).split("__LANDING_PROXIES__").join(landing));
