@@ -84,13 +84,13 @@
 - **导入 Clash**：尝试用 `clash://install-config?...` 唤起本机 Clash 客户端
 - **导入小火箭**：尝试用 `shadowrocket://add/sub://...` 唤起 Shadowrocket（小火箭）添加订阅
 
-### 4. 可选：换成住宅 IP 出口（🏠 落地选择）
+### 4. 可选：使用 VPN Gate 公共中继出口（🏠 落地选择）
 
 订阅里的「**🏠 落地选择**」分组默认首项是「**🚀 节点选择**」——不套任何落地，出口就是 WARP，
-行为和以前完全一样。把「🏠 落地选择」切到某个 `JP住宅-1` 这样的落地节点，就变成两跳链式出口：
+行为和以前完全一样。把「🏠 落地选择」切到某个 `JP VPN Gate 公共中继-1` 这样的落地节点，就变成两跳链式出口：
 
 ```
-客户端 → 🏠 落地选择（选 JP住宅-1）→ 🚀 节点选择（WARP 载体）→ 目标站点
+客户端 → 🏠 落地选择（选 JP VPN Gate 公共中继-1）→ 🚀 节点选择（WARP 载体）→ 目标站点
 ```
 
 ### ❓ 常见问题
@@ -149,9 +149,9 @@ README.md          本文档
 WARP 系合计 **98 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443`；配置缺失或端口非法时自动回退缺省值。
 节点名冲突时会追加 `-2` / `-3`（mihomo 不允许重名节点）。
 
-此外，YAML 订阅还会附带最多 **24 个 VPN Gate OpenVPN 落地节点**（`JP住宅-1` 这类命名，见下方「住宅落地」），
+此外，YAML 订阅还会附带最多 **24 个 VPN Gate OpenVPN 公共中继节点**（例如 `JP VPN Gate 公共中继-1`，见下方说明），
 所以一份完整 YAML 订阅的 `proxies` 通常是 **98 个 WARP 节点 + 最多 24 个落地节点 = 最多 122 个节点**；
-拉不到 VPN Gate 时就是 98 个节点（与是否带落地节点无关，WARP 节点数不变）。
+没有可用的 VPN Gate 成功池时仍是 98 个节点（与是否带落地节点无关，WARP 节点数不变）。
 
 `ips` 的每个条目既可以是普通 IP（如 `162.159.198.1`，原样使用），也可以是 IPv4 CIDR（如
 `162.159.192.0/24`）：CIDR 条目在**每次请求 `/sub` 时**于该网段内随机取 1 个主机地址（prefix ≤ 30
@@ -170,11 +170,11 @@ WARP 系合计 **98 个节点**。缺省端口：AmneziaWG `2408`、MASQUE `443`
 `rules:` 里 `RULE-SET,proxy-domain,...` 与兜底 `MATCH,...` 指向 `🏠 落地选择`，其余规则不变
 （内网 / 私有域名 / 国内域名 / 国内 IP / `GEOIP,CN` 一律 `DIRECT`，广告 `REJECT`）。
 所以落地分组保持默认首项 `🚀 节点选择` 时，代理流量走「🏠 落地选择 → 🚀 节点选择 → ⚡ 自动选择」，
-与只保留 WARP 时的行为等价；把「🏠 落地选择」切到某个 `JP住宅-1` 这类节点才是链式出口。
+与只保留 WARP 时的行为等价；把「🏠 落地选择」切到某个 `JP VPN Gate 公共中继-1` 这类节点才是链式出口。
 
 订阅正文由 `_worker.js` 内嵌的 `MIHOMO_TEMPLATE` 渲染，占位符只有四个：`__PROXIES__`（WARP 节点列表）、
 `__NODE_NAMES__`（分组里的 WARP 节点名）、`__VPNGATE_PROXIES__`（落地节点列表，无节点时整行删除）、
-`__LANDING_PROXIES__`（落地分组的成员，渲染为 `["🚀 节点选择"]` 或 `["🚀 节点选择", "JP住宅-1", ...]`），
+`__LANDING_PROXIES__`（落地分组的成员，渲染为 `["🚀 节点选择"]` 或 `["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]`），
 **按行替换、注释行不动**；渲染完还会自检一遍，若仍有 `__XXX__` 残留会直接报错。
 MASQUE 节点的 `sni` 从内置的域名池随机取（`随机SNI域名()`），所以每次拉订阅拿到的 `sni` 会不一样，属正常现象。
 
@@ -194,31 +194,29 @@ Cache-Control: no-store
 profile-update-interval: 24
 ```
 
-### 住宅落地（VPN Gate OpenVPN）
+### VPN Gate 公共中继落地（OpenVPN）
 
 YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染成 mihomo **原生 openvpn 出站**节点
 （`.ovpn` 里的 `ca` / `cert` / `key` 全部内联，所以不需要额外进程或 sidecar），放进「🏠 落地选择」分组：
 
 - **来源**：`https://www.vpngate.net/api/iphone/` 的 CSV（第 14 列是整份 `.ovpn` 的 base64），请求带
-  `User-Agent: Warp.yaml`，**6 秒超时**，只认 2xx 响应；CSV 最多解析 600 行。
+  `User-Agent: Warp.yaml`，单次 **15 秒超时**，只认 2xx 响应；请求失败或解析后没有可用节点时最多重试一次；CSV 最多解析 600 行。
 - **解析与过滤**：解 base64 → 解析 `.ovpn`（行级指令 + 内联块 `ca/cert/key/tls-auth/tls-crypt/tls-crypt-v2`）。
   只保留 **TCP**（`proto` 归一：`tcp` / `tcp-client` / `tcp4` / `tcp6` 按 TCP；`udp` / `udp4` / `udp6` 直接丢弃；
   未知或缺失按 TCP）且 **`ca` / `cert` / `key` 三个内联块齐全** 的节点；`remote` 的第一条为落地地址
   （没写端口按 1194，写了非法端口则丢弃该节点）。按 `host|port` 去重。
-- **分类与排序**：离线先验——`HostName` 以 `public-vpn` 开头视为**机房**（排后），其余按**家宽**（排前）；
-  再按 `Score` 降序 → `Speed` 降序 → `Ping` 升序（≤0 / 缺失视为无穷）→ host 升序 → port 升序。
+- **排序**：`HostName` 以 `public-vpn` 开头的条目排在其他节点之后；这只是排序策略，不是住宅 / 机房分类，也不能据此判断 IP 类型。
+  随后按 `Score` 降序 → `Speed` 降序 → `Ping` 升序（≤0 / 缺失视为无穷）→ host 升序 → port 升序。
 - **选点与命名**：最多 24 个。先按排序顺序取**每个国家的第一个**（保证国家覆盖），再按排序顺序补满；
-  命名 `<国家代码>住宅-<序号>`（家宽节点，如 `JP住宅-1`、`KR住宅-1`）/
-  `<国家代码>机房-<序号>`（`public-vpn` 前缀的机房节点，如 `JP机房-1`）；
-  国家代码 = `CountryShort` 大写后只留 `[A-Z0-9]`，为空则 `XX`；序号按「国家代码 + 类别」在最终选点顺序里从 1 递增。
+  所有节点统一命名为 `<国家代码> VPN Gate 公共中继-<序号>`，例如 `JP VPN Gate 公共中继-1`；
+  国家代码 = `CountryShort` 大写后只留 `[A-Z0-9]`，为空则 `XX`；序号在每个国家内从 1 递增。
 - **节点字段**：`type: openvpn`、`server`、`port`、`proto: tcp`、`dev: tun`（缺省）、`cipher`、`data-ciphers`
   （flow 列表）、`auth`、`ca`、`cert`、`key`、可选的 `tls-auth` / `tls-crypt` / `tls-crypt-v2`（三者互斥，按
   `tls-crypt-v2` > `tls-crypt` > `tls-auth` 只输出一个）、`key-direction`、`comp-lzo`（`no` 或缺省则不写）、
   `ping` / `ping-restart`（缺省 10 / 60；若 `ping-restart <= ping` 则取 `ping*6`）、`handshake-timeout: 30`、
   `udp: true`、以及固定指向「🚀 节点选择」的 `dialer-proxy`。字符串值一律双引号转义，PEM 的换行保留为 `\n`。
-- **缓存**：KV `vpngate:pool:v2` 存 `{at, nodes}`。有节点时 **3 小时**内直接用缓存；拉到 0 个有效节点或拉取失败时
-  写 `{at, nodes: []}` 做 **5 分钟**负缓存（避免每次拉订阅都打上游）。缓存内容损坏、节点字段不全
-  或节点名不是新格式（`JP住宅-1` / `JP机房-1`）时视为未命中（旧 key `vpngate:pool:v1` 不再读取）。
+- **缓存**：KV `vpngate:pool:v2` 保存最近成功节点池。成功池 3 小时内直接使用；刷新失败或本次解析无可用节点时，保留最近成功池并设置 **5 分钟**重试冷却；成功池最多保留 24 小时。若此前没有成功池，则空结果只缓存 5 分钟。损坏或缺字段的缓存视为未命中；旧版 `JP住宅-1` / `JP机房-1` 成功缓存会迁移为公共中继标签；旧 key `vpngate:pool:v1` 不读取。
+- **诊断日志**：记录请求结果状态与节点数量等汇总计数，不记录中继地址、CSV、证书、私钥或订阅 token。
 - **降级**：拉取 / 解析 / KV 读写任何一步失败都不会让订阅失败——响应仍是 200 的正常 YAML，只是落地分组里只剩 `🚀 节点选择`。
 - **仅 YAML**：小火箭订阅分支不请求 VPN Gate，也不含落地节点。
 - **链路**：落地节点的 `dialer-proxy` 指向「🚀 节点选择」，所以选中某个落地节点后是
@@ -226,7 +224,7 @@ YAML 订阅在生成时同步取一份 VPN Gate 的公共中继列表，渲染�
 - **限制（都是上游事实，不是配置问题）**：mihomo 的 openvpn 出站**只有 TCP**（UDP 中继一律不可用；节点块里的
   `udp: true` 只是 mihomo outbound 的能力宣告，不代表能走 UDP）；**只支持 IPv4**（VPN Gate 只发 v4，订阅里
   `ipv6: false`）；公共中继由志愿者提供，随时可能下线、限速或拒绝握手，列表本身也会几小时换一批，
-  所以不要把它当稳定专线；分类靠 `HostName` 先验（`public-vpn` 前缀判机房），不排除任何节点、只影响排序。
+  所以不要把它当稳定专线；`HostName` 前缀只影响排序，不排除节点，也不代表住宅或机房属性。
 
 ### 接口一览
 
@@ -273,7 +271,7 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 | `warp:masque:v1` | JSON | MASQUE 设备凭证（含私钥） |
 | `auth:subToken` | `{token, ts}` | 订阅 token |
 | `auth:fail:<IP>` | 失败次数 | 登录失败计数，TTL 600s |
-| `vpngate:pool:v2` | `{at, nodes}` | VPN Gate 落地节点池快照：有节点缓存 3 小时，失败 / 空结果负缓存 5 分钟（TTL 10800s / 300s） |
+| `vpngate:pool:v2` | `{at, nodes, retryAt?}` | VPN Gate 公共中继池：成功池 3 小时内有效、最多保留 24 小时；失败后 5 分钟重试冷却（TTL 10800s / 86400s / 300s） |
 
 ### 注册链路
 
@@ -298,14 +296,13 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
    （登录仍可用，接口可用 curl 调）。
 4. **订阅 token 没有过期时间**，只随「重置链接」变化；泄露后请立即重置。
 5. **VPN Gate 落地节点是公共中继，不保证可用**。中继由志愿者提供、列表几小时换一批，节点可能随时下线、
-   限速、端口不可达或握手被拒（`AUTH_FAILED`）。拉不到列表时落地分组里只剩 `🚀 节点选择`，订阅照常可用；
+   限速、端口不可达或握手被拒（`AUTH_FAILED`）。短暂刷新失败会继续使用最近成功池；没有成功池可用时分组只剩 `🚀 节点选择`，订阅照常可用。
    分组默认首项就是 `🚀 节点选择`（不套落地），所以不选落地节点时完全不受影响。
 6. **落地端点只支持 TCP，且只支持 IPv4**。mihomo 的 openvpn 出站只有 TCP 拨号路径，UDP 中继不会入池；
    VPN Gate 只发 IPv4 地址，订阅里 `ipv6: false`。
-7. **家宽 / 机房只是按 `HostName` 做的离线先验**：`HostName` 以 `public-vpn` 开头判为机房（排序靠后），
-   其余按家宽（排序靠前）。没有做 IP 画像交叉验证，也不排除机房节点，只影响排序。
+7. **节点均为 VPN Gate 志愿者提供的公共中继**。`HostName` 是否以 `public-vpn` 开头仅用于排序，不是住宅 / 机房标签，也没有做 IP 画像交叉验证。
 8. **落地节点依赖 VPN Gate 公共 API**（`www.vpngate.net`），它的可用性、限流与字段变更不受本项目控制；
-   请求超时 6 秒，失败会做 5 分钟负缓存，避免每次拉订阅都卡在超时上。
+   单次请求超时 15 秒，失败或解析为空会重试一次；刷新失败后 5 分钟再试，并在 24 小时保留期内沿用最近成功池。
 9. **FlClash 0.9.6+（Concord 内核）暂不兼容落地节点**。VPN Gate 发的是 **X.509 v1** 客户端证书，
    Concord 的 TLS 路径会报 `UnsupportedCertVersion` 并把全部落地节点 set aside，
    表现就是落地分组里只剩 `🚀 节点选择`——这属于内核兼容性问题，**不是订阅本身有问题**
@@ -321,7 +318,7 @@ token = md5(md5(ADMIN + host + UA) + String(Date.now()))   // 32 位小写 hex
 ## 🙏 致谢
 
 - [Cloudflare](https://www.cloudflare.com/) / [Cloudflare WARP](https://1.1.1.1/)
-- [VPN Gate](https://www.vpngate.net/) 及其公共中继志愿者（含家宽节点提供者）
+- [VPN Gate](https://www.vpngate.net/) 及其公共中继志愿者
 - [mihomo（Clash Meta）](https://github.com/MetaCubeX/mihomo)
 - [AmneziaWG](https://github.com/amnezia-vpn/amneziawg-go)
 - [WireGuard](https://www.wireguard.com/)

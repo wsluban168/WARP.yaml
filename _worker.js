@@ -69,8 +69,8 @@ const KV_WG = "warp:wg:v1";
 const KV_MASQUE = "warp:masque:v1";
 const KV_SUB_TOKEN = "auth:subToken";
 const KV_AUTH_FAIL = "auth:fail:";
-// VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
-// v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
+// VPN Gate 落地节点池快照：{at, nodes, retryAt?}（详见第 8.2 节）
+// v2：兼容旧住宅/机房命名缓存并在读取时统一改标为 VPN Gate 公共中继；旧 v1 key 不读取
 const KV_VPNGATE = "vpngate:pool:v2";
 
 const COOKIE_NAME = "warp_auth";
@@ -960,7 +960,7 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
 #
 # 校验（生成后必做，替换后的成品文件）：
@@ -1116,7 +1116,7 @@ proxy-groups:
     interval: 150
     tolerance: 50
     proxies: [__NODE_NAMES__]
-  # 住宅落地出口：默认首项「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
+  # VPN Gate 公共中继出口：默认首项「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
   # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
   # 注意：mihomo 的 openvpn 出站只支持 TCP，VPN Gate 侧也只发 IPv4（节点块里 udp: true 仅为内核 outbound 宣告）
   - name: "🏠 落地选择"
@@ -1701,7 +1701,7 @@ function renderNodeNames(nodeNames) {
 }
 
 /**
- * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "JP住宅-1", ...]`）。
+ * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
  * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
  * @param {string[]} vpnGateNames 落地节点名列表
@@ -1727,7 +1727,7 @@ function renderLandingProxies(vpnGateNames) {
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP住宅-1", ...]。
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP VPN Gate 公共中继-1", ...]。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
  * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[]}} data
@@ -1984,39 +1984,43 @@ function 生成Shadowrocket订阅(wg, masque) {
 }
 
 /* ---------------------------------------------------------------------------
- * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
+ * 8.2 VPN Gate 公共中继落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
  * 数据来源：VPN Gate 公共 API（CSV，第 14 列 = 整份 .ovpn 的 base64）。
- * 取舍（见 demo/XEHN VPNGate OpenVPN 家宽落地实现分析.md §2.1 / §5.1 / §6 / §12）：
+ * 取舍（参考 VPN Gate OpenVPN 公共中继节点池实现分析）：
  *   - 只收 TCP：mihomo 的 openvpn 出站只有 TCP 拨号路径，UDP 中继不可能可用；
  *   - 只收内联 ca / cert / key 齐全的 profile：缺凭据无法渲染出站；
  *   - 落地节点经载体拨出：节点块固定带 dialer-proxy（指向「🚀 节点选择」）；
- *   - 家宽 / 机房用离线先验：HostName 以 public-vpn 开头视为机房（排序靠后），其余按家宽；
- *   - 节点命名：`<国家代码>住宅-<序号>`（家宽）/ `<国家代码>机房-<序号>`（public-vpn 机房）；
- *   - 池是快照不累积：KV 成功缓存 3h，失败 / 空结果负缓存 5min。
- * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
+ *   - 全部节点均为 VPN Gate 志愿者提供的公共中继；HostName 仅用于排序，不据此推断住宅或机房属性；
+ *   - 节点统一命名：`<国家代码> VPN Gate 公共中继-<序号>`；
+ *   - 成功池缓存 3h；刷新失败或结果为空时保留上次成功池并在 5min 后重试，旧成功池最多保留 24h。
+ * 任何失败（网络、解析、KV）都不影响订阅生成：没有可用池时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
 /** VPN Gate 公共 API 地址（iphone CSV 接口，第 14 列为 .ovpn 的 base64）。 */
 const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
 /** 单次订阅最多注入的落地节点数（与上游客户端连接候选上限一致）。 */
 const VPNGATE_MAX_NODES = 24;
-/** 拉取 VPN Gate API 的超时（毫秒）。 */
-const VPNGATE_TIMEOUT_MS = 6000;
+/** 单次 VPN Gate API 请求超时（毫秒）。 */
+const VPNGATE_TIMEOUT_MS = 15000;
+/** 请求失败或解析为空时，额外重试次数。 */
+const VPNGATE_RETRIES = 1;
 /** 节点池成功结果的 KV 缓存时长（秒）。 */
 const VPNGATE_CACHE_TTL = 10800;
-/** 拉取失败 / 0 个有效节点时的负缓存时长（秒），避免每次拉订阅都打上游。 */
+/** 刷新失败后的重试冷却，以及无旧成功池时的空池缓存时长（秒）。 */
 const VPNGATE_FAIL_TTL = 300;
+/** 最近成功池的最大保留时间（秒），短暂故障时回退且不无限期保留证书材料。 */
+const VPNGATE_STALE_RETENTION_TTL = 86400;
 /** 落地节点块 dialer-proxy 固定指向的分组（WARP 载体，组名带 emoji）。 */
 const VPNGATE_DIALER_PROXY = "🚀 节点选择";
-/** 落地节点命名的类别后缀：家宽（普通节点，排序靠前）与机房（public-vpn 前缀的节点）。 */
-const VPNGATE_LABEL_HOME = "住宅";
-const VPNGATE_LABEL_IDC = "机房";
+/** 节点标签：明确表示为 VPN Gate 公共中继，不推断住宅或机房属性。 */
+const VPNGATE_LABEL_PUBLIC_RELAY = " VPN Gate 公共中继";
 /**
  * 落地节点名的合法格式（校验 KV 里可能存在的旧版本 / 损坏节点）。
- * 形如 `JP住宅-1`、`KR机房-2`：国家代码（大写字母/数字）+ 类别（住宅|机房）+ 连字符 + 从 1 递增的序号。
+ * 形如 `JP VPN Gate 公共中继-1`：国家代码 + 明确的公共中继标签 + 从 1 递增的序号。
  */
-const VPNGATE_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
+const VPNGATE_NAME_RE = /^[A-Z0-9]+ VPN Gate 公共中继-[1-9]\d*$/;
+const VPNGATE_LEGACY_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
 /** CSV 最多解析的行数（解析满即停）。 */
 const VPNGATE_PARSE_CAP = 600;
 /** 请求 VPN Gate API 时携带的 User-Agent。 */
@@ -2317,7 +2321,8 @@ function sanitizeCountryCode(raw) {
 
 /**
  * 落地节点排序比较器（顺序固定）：
- *   机房/家宽（家宽在前）→ Score 降序 → Speed 降序 → Ping 升序（<=0/缺失视为无穷）→ host 升序 → port 升序。
+ *   public-vpn HostName 前缀优先级（仅排序提示，不推断节点属性）→ Score 降序 → Speed 降序 → Ping 升序
+ *   （<=0/缺失视为无穷）→ host 升序 → port 升序。
  * @param {object} a 节点 A
  * @param {object} b 节点 B
  * @returns {number}
@@ -2364,9 +2369,7 @@ function selectVpnGateNodes(nodes, max) {
 }
 
 /**
- * 给选中的节点命名：`<CC>住宅-<n>`（家宽）或 `<CC>机房-<n>`（public-vpn 机房）。
- * 序号按 `(国家代码 | 类别)` 维度在最终选点顺序中从 1 递增，保证唯一且可读
- * （如 `JP住宅-1`、`JP住宅-2`、`JP机房-1` 各自独立计数）。
+ * 给选中的节点统一标为 VPN Gate 公共中继，序号按国家代码在最终选点顺序中从 1 递增。
  * @param {object[]} nodes 选中的节点
  * @returns {object[]} 带 name 字段的新节点数组（不改原对象）
  */
@@ -2374,11 +2377,9 @@ function nameVpnGateNodes(nodes) {
     const counters = new Map();
     return nodes.map((node) => {
         const cc = sanitizeCountryCode(node && node.countryShort);
-        const label = node && node.classRank === 1 ? VPNGATE_LABEL_IDC : VPNGATE_LABEL_HOME;
-        const key = `${cc}|${label}`;
-        const index = (counters.get(key) || 0) + 1;
-        counters.set(key, index);
-        return { ...node, name: `${cc}${label}-${index}` };
+        const index = (counters.get(cc) || 0) + 1;
+        counters.set(cc, index);
+        return { ...node, name: `${cc}${VPNGATE_LABEL_PUBLIC_RELAY}-${index}` };
     });
 }
 
@@ -2387,17 +2388,20 @@ function nameVpnGateNodes(nodes) {
  * 过滤条件：.ovpn 可解码、TCP、remote 合法、内联 ca/cert/key 齐全；
  * 按 `host|port` 去重（保留 CSV 中先出现的）；最多保留 VPNGATE_MAX_NODES 个。
  * @param {string} csvText HTTP 响应正文
+ * @param {object} [diagnostics] 仅包含节点数量的内部计数对象
  * @returns {object[]} 带 name 的落地节点数组（可能为空）
  */
-function buildVpnGatePool(csvText) {
+function buildVpnGatePool(csvText, diagnostics) {
     const rows = parseVpnGateCsv(csvText);
     const seen = new Set();
     const nodes = [];
+    let validProfiles = 0;
     for (const fields of rows) {
         const profileText = decodeVpnGateProfile(fields[14]);
         if (!profileText) continue;
         const parsed = parseOpenVpnProfile(profileText);
         if (!parsed) continue;
+        validProfiles += 1;
         const key = `${parsed.host}|${parsed.port}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -2407,7 +2411,7 @@ function buildVpnGatePool(csvText) {
             ...parsed,
             hostName,
             countryShort: String(fields[6] === null || fields[6] === undefined ? "" : fields[6]).trim(),
-            // 离线先验：public-vpn 前缀是机房（排后），其余视为家宽（排前）
+            // HostName 前缀仅作为排序提示；所有条目仍然是 VPN Gate 志愿者公共中继。
             classRank: /^public-vpn/i.test(hostName) ? 1 : 0,
             score: toFiniteNumber(fields[2]),
             speed: toFiniteNumber(fields[4]),
@@ -2415,20 +2419,26 @@ function buildVpnGatePool(csvText) {
         });
     }
     nodes.sort(compareVpnGateNodes);
-    return nameVpnGateNodes(selectVpnGateNodes(nodes, VPNGATE_MAX_NODES));
+    const selected = nameVpnGateNodes(selectVpnGateNodes(nodes, VPNGATE_MAX_NODES));
+    if (diagnostics && typeof diagnostics === "object") {
+        diagnostics.csvRows = rows.length;
+        diagnostics.validProfiles = validProfiles;
+        diagnostics.uniqueNodes = nodes.length;
+        diagnostics.selectedNodes = selected.length;
+    }
+    return selected;
 }
-
 /**
  * 校验一条落地节点是否还能用于渲染（KV 里可能存着旧版本 / 损坏数据）。
- * name 必须符合新命名格式（`JP住宅-1` / `JP机房-1`），因此旧命名缓存会被判为不可用。
+ * name 必须符合 VPN Gate 公共中继或可迁移的旧命名格式；可迁移的旧缓存会在读取时重新命名。
  * @param {unknown} node 待校验对象
  * @returns {boolean}
  */
 function isValidVpnGateNode(node) {
     if (!node || typeof node !== "object") return false;
     if (typeof node.name !== "string" || !node.name) return false;
-    // 只接受新命名格式（JP住宅-1 / JP机房-1），旧的 VPNGate-JP-1 缓存数据一律视为不可用
-    if (!VPNGATE_NAME_RE.test(node.name)) return false;
+    // 接受当前标签和旧标签，供旧成功池迁移；输出时统一改为 VPN Gate 公共中继标签。
+    if (!VPNGATE_NAME_RE.test(node.name) && !VPNGATE_LEGACY_NAME_RE.test(node.name)) return false;
     if (typeof node.host !== "string" || !node.host) return false;
     if (!Number.isInteger(node.port) || node.port < PORT_MIN || node.port > PORT_MAX) return false;
     for (const field of ["ca", "cert", "key"]) {
@@ -2498,9 +2508,9 @@ function renderVpnGateProxy(node) {
 }
 
 /**
- * 拉取 VPN Gate API 的 CSV 正文（6s 超时，仅 2xx 视为成功）。
- * 任何失败（超时 / 网络异常 / 非 2xx）都返回空串，不抛错。
- * @returns {Promise<string>} CSV 正文，或空串
+ * 拉取 VPN Gate API 的 CSV 正文（单次 15s 超时；成功时返回 CSV 和安全状态码）。
+ * 失败（超时 / 网络异常 / 非 2xx / 空正文）以固定状态枚举返回，不抛错。
+ * @returns {Promise<{csv: string, outcome: string, status: number}>} CSV 正文与状态
  */
 async function fetchVpnGateCsv() {
     const controller = new AbortController();
@@ -2513,50 +2523,169 @@ async function fetchVpnGateCsv() {
             headers: { "User-Agent": VPNGATE_USER_AGENT },
             signal: controller.signal,
         });
-        if (!res || !res.ok) return "";
-        return await res.text();
+        if (!res) return { csv: "", outcome: "no_response", status: 0 };
+        if (!res.ok) return { csv: "", outcome: "http_error", status: Number(res.status) || 0 };
+        const csv = await res.text();
+        if (!csv.trim()) return { csv: "", outcome: "empty_body", status: Number(res.status) || 0 };
+        return { csv, outcome: "ok", status: Number(res.status) || 0 };
     } catch {
-        return "";
+        return { csv: "", outcome: "request_error", status: 0 };
     } finally {
         clearTimeout(timer);
     }
 }
 
 /**
- * 取 VPN Gate 落地节点池（KV 缓存 → 未命中则拉取 API + 解析 + 选点 → 回写 KV）。
- * 缓存语义（只用 KV，不做模块级内存缓存）：
- *   - 命中：缓存 `{at, nodes}` 且 `Date.now() - at` 小于 TTL（有节点 3h / 空节点 5min），且节点全部通过基本校验；
- *   - 未命中：拉取 API；有节点则写 `{at, nodes}`（TTL 3h），否则写 `{at, nodes: []}`（TTL 5min）。
- * 永不抛错：任何异常 / 坏数据都按「没有可用落地节点」处理，返回 []。
+ * 记录仅含状态枚举和整数计数的安全诊断；不记录主机、CSV、证书、私钥或订阅 token。
+ * @param {object} stats 内部刷新计数
+ */
+function logVpnGateRefresh(stats) {
+    try {
+        if (typeof console === "undefined" || typeof console.info !== "function") return;
+        const allowedOutcomes = new Set([
+            "updated", "request_error", "http_error", "no_response", "empty_body", "no_valid_nodes", "parse_error", "stale_fallback",
+        ]);
+        const count = (value) => Number.isFinite(Number(value)) ? Math.max(0, Math.floor(Number(value))) : 0;
+        const safe = {
+            attempts: count(stats.attempts),
+            outcome: allowedOutcomes.has(stats.outcome) ? stats.outcome : "unknown",
+            httpStatus: count(stats.httpStatus),
+            csvRows: count(stats.csvRows),
+            validProfiles: count(stats.validProfiles),
+            uniqueNodes: count(stats.uniqueNodes),
+            selectedNodes: count(stats.selectedNodes),
+            staleFallback: Boolean(stats.staleFallback),
+            cacheWrite: Boolean(stats.cacheWrite),
+        };
+        console.info("[vpngate] pool_refresh", JSON.stringify(safe));
+    } catch { /* 日志不可用时不影响订阅 */ }
+}
+
+/**
+ * 取 VPN Gate 落地节点池：缓存命中则直接返回；刷新最多请求两次；失败或空结果时保留最近成功池。
+ * 最近成功池按 at 判断 3h 新鲜度，24h 后自动丢弃；失败后 5min 内不重复请求上游。
+ * 永不抛错：没有可用成功池时返回 []，不影响订阅生成。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
  */
 async function loadVPNGatePool(env) {
+    const diagnostics = {
+        attempts: 0,
+        outcome: "request_error",
+        httpStatus: 0,
+        csvRows: 0,
+        validProfiles: 0,
+        uniqueNodes: 0,
+        selectedNodes: 0,
+        staleFallback: false,
+        cacheWrite: false,
+    };
+    let lastSuccessfulNodes = null;
+    let lastSuccessfulAt = 0;
+
     try {
         const cached = await kvJson(env, KV_VPNGATE);
         const now = Date.now();
         if (cached && Array.isArray(cached.nodes)) {
             const at = Number(cached.at) || 0;
-            const ttlMs = (cached.nodes.length ? VPNGATE_CACHE_TTL : VPNGATE_FAIL_TTL) * 1000;
-            if (at > 0 && now - at < ttlMs) {
-                if (cached.nodes.length === 0) return [];
-                if (cached.nodes.every(isValidVpnGateNode)) return cached.nodes;
-                // 缓存里的节点已损坏 → 视为未命中，继续走拉取
+            const ageMs = now - at;
+            if (cached.nodes.length === 0 && at > 0 && ageMs >= 0 && ageMs < VPNGATE_FAIL_TTL * 1000) {
+                return [];
+            }
+            if (
+                cached.nodes.length > 0 &&
+                at > 0 && ageMs >= 0 && ageMs < VPNGATE_STALE_RETENTION_TTL * 1000 &&
+                cached.nodes.every(isValidVpnGateNode)
+            ) {
+                const needsRelabel = cached.nodes.some((node) => !VPNGATE_NAME_RE.test(node.name));
+                lastSuccessfulNodes = needsRelabel ? nameVpnGateNodes(cached.nodes) : cached.nodes;
+                lastSuccessfulAt = at;
+                if (ageMs < VPNGATE_CACHE_TTL * 1000) {
+                    if (needsRelabel) {
+                        const remainingSeconds = Math.max(
+                            60,
+                            Math.ceil((lastSuccessfulAt + VPNGATE_STALE_RETENTION_TTL * 1000 - now) / 1000),
+                        );
+                        await kvPutJson(
+                            env,
+                            KV_VPNGATE,
+                            { at: lastSuccessfulAt, nodes: lastSuccessfulNodes },
+                            { expirationTtl: remainingSeconds },
+                        );
+                    }
+                    return lastSuccessfulNodes;
+                }
+                const retryAt = Number(cached.retryAt) || 0;
+                if (retryAt > now) return lastSuccessfulNodes;
             }
         }
+    } catch { /* KV 读取失败时尝试刷新；异常不泄露 KV 内容 */ }
 
-        const csv = await fetchVpnGateCsv();
-        const nodes = csv ? buildVpnGatePool(csv) : [];
-        const savedAt = Date.now();
-        if (nodes.length) {
-            await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes }, { expirationTtl: VPNGATE_CACHE_TTL });
+    for (let attempt = 0; attempt <= VPNGATE_RETRIES; attempt += 1) {
+        diagnostics.attempts += 1;
+        diagnostics.csvRows = 0;
+        diagnostics.validProfiles = 0;
+        diagnostics.uniqueNodes = 0;
+        diagnostics.selectedNodes = 0;
+        const fetched = await fetchVpnGateCsv();
+        diagnostics.httpStatus = fetched.status;
+        if (!fetched.csv) {
+            diagnostics.outcome = fetched.outcome;
+            continue;
+        }
+
+        let nodes = [];
+        try {
+            nodes = buildVpnGatePool(fetched.csv, diagnostics);
+        } catch {
+            diagnostics.outcome = "parse_error";
+            continue;
+        }
+        if (nodes.length > 0) {
+            const savedAt = Date.now();
+            diagnostics.outcome = "updated";
+            diagnostics.cacheWrite = await kvPutJson(
+                env,
+                KV_VPNGATE,
+                { at: savedAt, nodes },
+                { expirationTtl: VPNGATE_STALE_RETENTION_TTL },
+            );
+            logVpnGateRefresh(diagnostics);
             return nodes;
         }
-        await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes: [] }, { expirationTtl: VPNGATE_FAIL_TTL });
-        return [];
-    } catch {
-        return [];
+        diagnostics.outcome = "no_valid_nodes";
     }
+
+    const failedAt = Date.now();
+    if (
+        lastSuccessfulNodes && lastSuccessfulAt > 0 &&
+        failedAt - lastSuccessfulAt < VPNGATE_STALE_RETENTION_TTL * 1000
+    ) {
+        diagnostics.outcome = "stale_fallback";
+        diagnostics.staleFallback = true;
+        diagnostics.selectedNodes = lastSuccessfulNodes.length;
+        const remainingSeconds = Math.max(
+            60,
+            Math.ceil((lastSuccessfulAt + VPNGATE_STALE_RETENTION_TTL * 1000 - failedAt) / 1000),
+        );
+        diagnostics.cacheWrite = await kvPutJson(
+            env,
+            KV_VPNGATE,
+            { at: lastSuccessfulAt, nodes: lastSuccessfulNodes, retryAt: failedAt + VPNGATE_FAIL_TTL * 1000 },
+            { expirationTtl: remainingSeconds },
+        );
+        logVpnGateRefresh(diagnostics);
+        return lastSuccessfulNodes;
+    }
+
+    diagnostics.cacheWrite = await kvPutJson(
+        env,
+        KV_VPNGATE,
+        { at: failedAt, nodes: [], retryAt: failedAt + VPNGATE_FAIL_TTL * 1000 },
+        { expirationTtl: VPNGATE_FAIL_TTL },
+    );
+    logVpnGateRefresh(diagnostics);
+    return [];
 }
 
 /* ============================================================================
@@ -3069,7 +3198,7 @@ async function handleSub(env, url, ua) {
             body = 生成Shadowrocket订阅(wg, masque);
         } else {
             // YAML 订阅：同步取 VPN Gate 落地节点池。loadVPNGatePool 永不抛错，
-            // 失败 / 空结果时落地节点数组为空，生成的 YAML 里「🏠 落地选择」只剩 ["🚀 节点选择"]。
+            // 无可用成功池时「🏠 落地选择」只剩 ["🚀 节点选择"]；短暂刷新失败会沿用上次成功池。
             const vpnGateNodes = await loadVPNGatePool(env);
             body = 生成完整配置(wg, masque, vpnGateNodes);
         }
